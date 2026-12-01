@@ -5,7 +5,7 @@ import type { LocalOrigin, Point3D, PreparedPointCloud } from './types';
  * Proyecta una nube de puntos WGS84 a desplazamientos Mercator Float32
  * relativos a un origen local común para evitar temblor de precisión (jittering).
  */
-export function preparePointCloud(points: Point3D[]): PreparedPointCloud {
+export function preparePointCloud(points: Point3D[], zOffset = 0): PreparedPointCloud {
   if (points.length === 0) {
     return {
       origin: null,
@@ -27,7 +27,7 @@ export function preparePointCloud(points: Point3D[]): PreparedPointCloud {
 
   const meanLng = sumLng / points.length;
   const meanLat = sumLat / points.length;
-  const meanZ = sumZ / points.length;
+  const meanZ = sumZ / points.length + zOffset;
   const mcOrigin = maplibregl.MercatorCoordinate.fromLngLat([meanLng, meanLat], 0);
 
   const origin: LocalOrigin = {
@@ -45,7 +45,7 @@ export function preparePointCloud(points: Point3D[]): PreparedPointCloud {
 
   for (let i = 0; i < points.length; i++) {
     const p = points[i];
-    const mc = maplibregl.MercatorCoordinate.fromLngLat([p.lng, p.lat], p.z);
+    const mc = maplibregl.MercatorCoordinate.fromLngLat([p.lng, p.lat], p.z + zOffset);
     const dz = mc.z - origin.z;
     positions[i * 3] = mc.x - origin.x;
     positions[i * 3 + 1] = mc.y - origin.y;

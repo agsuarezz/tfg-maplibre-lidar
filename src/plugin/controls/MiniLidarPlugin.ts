@@ -96,8 +96,8 @@ export class MiniLidarPlugin implements maplibregl.IControl {
   }
 
   /** Prepara los puntos en el Core espacial, los envía al renderizador y actualiza el centro 3D. */
-  loadPoints(points: Point3D[], flyTo = false): void {
-    const prepared = preparePointCloud(points);
+  loadPoints(points: Point3D[], flyTo = false, zOffset = 0): void {
+    const prepared = preparePointCloud(points, zOffset);
     this.renderer.setPreparedCloud(prepared);
     if (this.countEl) this.countEl.textContent = `${prepared.pointCount.toLocaleString('es-ES')} puntos`;
     if (!prepared.origin) {
@@ -113,12 +113,13 @@ export class MiniLidarPlugin implements maplibregl.IControl {
 
   /** Carga cualquier formato soportado por el LoaderRegistry. */
   async load(url: string, flyTo = true, options: PointCloudLoadOptions = {}): Promise<void> {
+    const zOffset = options.zOffset ?? 0;
     let receivedProgress = false;
     const points = await this.registry.load(url, {
       ...options,
       onProgress: (pts, depth) => {
         receivedProgress = true;
-        this.loadPoints(pts, false);
+        this.loadPoints(pts, false, zOffset);
         if (this.countEl) {
           this.countEl.textContent = `${pts.length.toLocaleString('es-ES')} puntos (LOD ${depth})`;
         }
@@ -127,7 +128,7 @@ export class MiniLidarPlugin implements maplibregl.IControl {
     });
 
     if (!receivedProgress) {
-      this.loadPoints(points, flyTo);
+      this.loadPoints(points, flyTo, zOffset);
       return;
     }
 

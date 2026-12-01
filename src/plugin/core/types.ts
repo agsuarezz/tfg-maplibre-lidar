@@ -30,6 +30,8 @@ export interface PointCloudLoadOptions {
   groundAlign?: boolean;
   /** Profundidad máxima del octree a descargar cuando el formato lo soporte. */
   maxDepth?: number;
+  /** Desplazamiento vertical en metros aplicado a la nube (por defecto 0). */
+  zOffset?: number;
   /** Fuerza un identificador de loader concreto en lugar de autodetectarlo por URL. */
   format?: string;
   /** Callback tras cargar cada nivel de detalle (LOD 0, 1, 2...). */
