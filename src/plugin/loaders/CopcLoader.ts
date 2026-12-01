@@ -2,16 +2,9 @@ import { Copc, type Hierarchy } from 'copc';
 import { createLazPerf, type LazPerf } from 'laz-perf';
 import lazPerfWasmUrl from 'laz-perf/lib/web/laz-perf.wasm?url';
 import proj4 from 'proj4';
-import type { Point3D } from './PointCloudLayer';
+import type { Point3D, PointCloudLoadOptions, PointCloudLoader } from '../core/types';
 
-export interface CopcLoadOptions {
-  /** Resta la cota mínima para apoyar la nube sobre el mapa plano (por defecto true). */
-  groundAlign?: boolean;
-  /** Profundidad máxima del octree a descargar (por defecto todas). */
-  maxDepth?: number;
-  /** Callback tras cargar cada nivel de detalle (LOD 0, 1, 2...). */
-  onProgress?: (points: Point3D[], depth: number) => void;
-}
+export type CopcLoadOptions = PointCloudLoadOptions;
 
 let lazPerfPromise: Promise<LazPerf> | null = null;
 
@@ -95,4 +88,17 @@ export async function loadCopc(url: string, options: CopcLoadOptions = {}): Prom
   }
 
   return points;
+}
+
+/** Cargador de nubes en formato Cloud Optimized Point Cloud (.copc.laz). */
+export class CopcLoader implements PointCloudLoader {
+  readonly id = 'copc';
+
+  canLoad(url: string): boolean {
+    return /\.copc\.laz(\?.*)?$/i.test(url);
+  }
+
+  load(url: string, options: PointCloudLoadOptions = {}): Promise<Point3D[]> {
+    return loadCopc(url, options);
+  }
 }

@@ -1,10 +1,6 @@
-import * as maplibregl from 'maplibre-gl';
-
-export interface Point3D {
-  lng: number;
-  lat: number;
-  z: number;
-}
+import type * as maplibregl from 'maplibre-gl';
+import { translateCameraMatrix } from '../core/MercatorCore';
+import type { LocalOrigin, PointCloudRenderer, PreparedPointCloud } from '../core/types';
 
 const VERTEX_SHADER = `#version 300 es
 in vec3 a_pos;
@@ -29,7 +25,7 @@ void main() {
 }`;
 
 /** Capa WebGL2 personalizada de MapLibre para renderizar nubes de puntos 3D en GPU. */
-export class PointCloudLayer implements maplibregl.CustomLayerInterface {
+export class PointCloudLayer implements maplibregl.CustomLayerInterface, PointCloudRenderer {
   readonly id: string;
   readonly type = 'custom' as const;
   readonly renderingMode = '3d' as const;
@@ -44,7 +40,7 @@ export class PointCloudLayer implements maplibregl.CustomLayerInterface {
   private uPointSize: WebGLUniformLocation | null = null;
   private uMinZ: WebGLUniformLocation | null = null;
   private uMaxZ: WebGLUniformLocation | null = null;
-  private origin: maplibregl.MercatorCoordinate | null = null;
+  private origin: LocalOrigin | null = null;
   private pendingData: Float32Array | null = null;
   private needsUpload = false;
   private pointCount = 0;
@@ -56,42 +52,13 @@ export class PointCloudLayer implements maplibregl.CustomLayerInterface {
     this.pointSize = pointSize;
   }
 
-  /** Proyecta a Mercator y guarda desplazamientos relativos para evitar temblor Float32. */
-  setPoints(points: Point3D[]): void {
-    if (points.length === 0) {
-      this.origin = null;
-      this.pendingData = new Float32Array(0);
-      this.pointCount = 0;
-      this.needsUpload = true;
-      this.map?.triggerRepaint();
-      return;
-    }
-
-    let sumLng = 0, sumLat = 0;
-    for (const p of points) { sumLng += p.lng; sumLat += p.lat; }
-    const origin = maplibregl.MercatorCoordinate.fromLngLat(
-      [sumLng / points.length, sumLat / points.length],
-      0
-    );
-
-    const data = new Float32Array(points.length * 3);
-    let minZ = Infinity, maxZ = -Infinity;
-    for (let i = 0; i < points.length; i++) {
-      const p = points[i];
-      const mc = maplibregl.MercatorCoordinate.fromLngLat([p.lng, p.lat], p.z);
-      const dz = mc.z - origin.z;
-      data[i * 3] = mc.x - origin.x;
-      data[i * 3 + 1] = mc.y - origin.y;
-      data[i * 3 + 2] = dz;
-      if (dz < minZ) minZ = dz;
-      if (dz > maxZ) maxZ = dz;
-    }
-
-    this.origin = origin;
-    this.pendingData = data;
-    this.pointCount = points.length;
-    this.minZ = minZ;
-    this.maxZ = maxZ;
+  /** Recibe una nube ya proyectada por el Core y programa su subida a GPU. */
+  setPreparedCloud(cloud: PreparedPointCloud): void {
+    this.origin = cloud.origin;
+    this.pendingData = cloud.positions;
+    this.pointCount = cloud.pointCount;
+    this.minZ = cloud.minZ;
+    this.maxZ = cloud.maxZ;
     this.needsUpload = true;
     this.map?.triggerRepaint();
   }
@@ -126,14 +93,7 @@ export class PointCloudLayer implements maplibregl.CustomLayerInterface {
     }
     if (this.pointCount === 0 || !this.origin) return;
 
-    // Traslada la matriz de cámara en Float64 al origen local de la nube
-    const main = options.defaultProjectionData.mainMatrix;
-    const m = new Float32Array(main);
-    for (let r = 0; r < 4; r++) {
-      m[12 + r] =
-        main[r] * this.origin.x + main[4 + r] * this.origin.y +
-        main[8 + r] * this.origin.z + main[12 + r];
-    }
+    const m = translateCameraMatrix(options.defaultProjectionData.mainMatrix, this.origin);
 
     gl.useProgram(this.program);
     gl.uniformMatrix4fv(this.uMatrix, false, m);
@@ -149,7 +109,10 @@ export class PointCloudLayer implements maplibregl.CustomLayerInterface {
     if (this.buffer) gl.deleteBuffer(this.buffer);
     if (this.vao) gl.deleteVertexArray(this.vao);
     if (this.program) gl.deleteProgram(this.program);
-    this.buffer = null; this.vao = null; this.program = null; this.map = undefined;
+    this.buffer = null;
+    this.vao = null;
+    this.program = null;
+    this.map = undefined;
   }
 }
 
@@ -164,8 +127,11 @@ function createProgram(gl: WebGL2RenderingContext, vsSrc: string, fsSrc: string)
   const vs = compile(gl.VERTEX_SHADER, vsSrc);
   const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
   const p = gl.createProgram()!;
-  gl.attachShader(p, vs); gl.attachShader(p, fs); gl.linkProgram(p);
-  gl.deleteShader(vs); gl.deleteShader(fs);
+  gl.attachShader(p, vs);
+  gl.attachShader(p, fs);
+  gl.linkProgram(p);
+  gl.deleteShader(vs);
+  gl.deleteShader(fs);
   if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p) ?? 'Link error');
   return p;
 }

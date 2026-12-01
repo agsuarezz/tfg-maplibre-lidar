@@ -1,7 +1,7 @@
 import * as maplibregl from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
-import { MiniLidarPlugin } from './plugin/MiniLidarPlugin';
+import { MiniLidarPlugin } from './plugin';
 
 // Necesario en Vite para que el Web Worker de MapLibre cargue correctamente en dev
 maplibregl.setWorkerUrl(maplibreWorkerUrl);
@@ -23,6 +23,6 @@ map.addControl(new maplibregl.NavigationControl(), 'top-right');
 
 const lidar = new MiniLidarPlugin({ pointSize: 3 });
 map.addControl(lidar, 'top-left');
-lidar.loadCopc('/eii-ulpgc.copc.laz', false).catch((err) => {
+lidar.load('/eii-ulpgc.copc.laz', false).catch((err) => {
   console.error('Error cargando nube de puntos:', err);
 });
