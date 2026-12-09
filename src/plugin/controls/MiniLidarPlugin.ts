@@ -23,7 +23,7 @@ export interface MiniLidarOptions {
   orbitController?: OrbitController;
 }
 
-/** Control de MapLibre que coordina la carga multiformato, el Core espacial y el renderizador. */
+/** MapLibre control that coordinates multi-format loading, the spatial Core, and the renderer. */
 export class MiniLidarPlugin implements maplibregl.IControl {
   private map?: maplibregl.Map;
   private readonly renderer: MapLibrePointCloudRenderer;
@@ -65,16 +65,16 @@ export class MiniLidarPlugin implements maplibregl.IControl {
     box.style.cssText = 'padding:8px 10px;font:12px/1.4 system-ui,sans-serif;min-width:145px;';
     box.innerHTML =
       '<div style="font-weight:700;margin-bottom:2px;">Mini LiDAR</div>' +
-      '<div data-count style="color:#475569;margin-bottom:6px;">Cargando...</div>' +
-      `<div style="display:flex;gap:4px;"><button type="button" data-center style="${btnCss}">Centrar</button>` +
-      `<button type="button" data-toggle style="${btnCss}">Ocultar</button></div>`;
+      '<div data-count style="color:#475569;margin-bottom:6px;">Loading...</div>' +
+      `<div style="display:flex;gap:4px;"><button type="button" data-center style="${btnCss}">Center</button>` +
+      `<button type="button" data-toggle style="${btnCss}">Hide</button></div>`;
 
     this.countEl = box.querySelector('[data-count]')!;
     this.toggleBtn = box.querySelector('[data-toggle]')!;
     box.querySelector('[data-center]')!.addEventListener('click', () => this.flyToCloud());
     this.toggleBtn.addEventListener('click', () => {
       this.renderer.visible = !this.renderer.visible;
-      this.toggleBtn!.textContent = this.renderer.visible ? 'Ocultar' : 'Mostrar';
+      this.toggleBtn!.textContent = this.renderer.visible ? 'Hide' : 'Show';
       this.map?.triggerRepaint();
     });
 
@@ -89,17 +89,17 @@ export class MiniLidarPlugin implements maplibregl.IControl {
     this.map = undefined;
   }
 
-  /** Registra un nuevo cargador en tiempo de ejecución (OCP). */
+  /** Registers a new loader at runtime (OCP). */
   registerLoader(loader: PointCloudLoader): this {
     this.registry.register(loader);
     return this;
   }
 
-  /** Prepara los puntos en el Core espacial, los envía al renderizador y actualiza el centro 3D. */
+  /** Prepares points in the spatial Core, sends them to the renderer, and updates the 3D center. */
   loadPoints(points: Point3D[], flyTo = false, zOffset = 0): void {
     const prepared = preparePointCloud(points, zOffset);
     this.renderer.setPreparedCloud(prepared);
-    if (this.countEl) this.countEl.textContent = `${prepared.pointCount.toLocaleString('es-ES')} puntos`;
+    if (this.countEl) this.countEl.textContent = `${prepared.pointCount.toLocaleString('en-US')} points`;
     if (!prepared.origin) {
       this.center = null;
       this.centerZ = 0;
@@ -111,7 +111,7 @@ export class MiniLidarPlugin implements maplibregl.IControl {
     else this.map?.jumpTo({ center: this.center, elevation: this.centerZ });
   }
 
-  /** Carga cualquier formato soportado por el LoaderRegistry. */
+  /** Loads any format supported by the LoaderRegistry. */
   async load(url: string, flyTo = true, options: PointCloudLoadOptions = {}): Promise<void> {
     const zOffset = options.zOffset ?? 0;
     let receivedProgress = false;
@@ -121,7 +121,7 @@ export class MiniLidarPlugin implements maplibregl.IControl {
         receivedProgress = true;
         this.loadPoints(pts, false, zOffset);
         if (this.countEl) {
-          this.countEl.textContent = `${pts.length.toLocaleString('es-ES')} puntos (LOD ${depth})`;
+          this.countEl.textContent = `${pts.length.toLocaleString('en-US')} points (LOD ${depth})`;
         }
         options.onProgress?.(pts, depth);
       },
@@ -132,16 +132,16 @@ export class MiniLidarPlugin implements maplibregl.IControl {
       return;
     }
 
-    if (this.countEl) this.countEl.textContent = `${points.length.toLocaleString('es-ES')} puntos`;
+    if (this.countEl) this.countEl.textContent = `${points.length.toLocaleString('en-US')} points`;
     if (flyTo) this.flyToCloud();
   }
 
-  /** Descarga y parsea una nube ASCII .xyz (lng lat z). */
+  /** Downloads and parses an ASCII .xyz (lng lat z) point cloud. */
   async loadXYZ(url: string, flyTo = true): Promise<void> {
     await this.load(url, flyTo, { format: 'xyz' });
   }
 
-  /** Descarga y renderiza progresivamente por niveles (LOD) un archivo .copc.laz. */
+  /** Progressively downloads and renders a .copc.laz file by level of detail (LOD). */
   async loadCopc(
     url: string,
     flyTo = true,

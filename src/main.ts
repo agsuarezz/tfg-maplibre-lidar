@@ -3,10 +3,10 @@ import 'maplibre-gl/dist/maplibre-gl.css';
 import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import { MiniLidarPlugin } from './plugin';
 
-// Necesario en Vite para que el Web Worker de MapLibre cargue correctamente en dev
+// Required in Vite so the MapLibre Web Worker loads properly in dev mode
 maplibregl.setWorkerUrl(maplibreWorkerUrl);
 
-// Centro del Edificio de Informática y Matemáticas (EII ULPGC, Tafira)
+// Center of the Computer Science & Mathematics Building (EII ULPGC, Tafira)
 const EII_ULPGC: [number, number] = [-15.4514, 28.07334];
 
 const map = new maplibregl.Map({
@@ -24,5 +24,5 @@ map.addControl(new maplibregl.NavigationControl(), 'top-right');
 const lidar = new MiniLidarPlugin({ pointSize: 3 });
 map.addControl(lidar, 'top-left');
 lidar.load('/eii-ulpgc.copc.laz', false, { zOffset: -5 }).catch((err) => {
-  console.error('Error cargando nube de puntos:', err);
+  console.error('Error loading point cloud:', err);
 });

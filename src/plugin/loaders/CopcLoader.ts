@@ -12,17 +12,17 @@ function getLazPerf(): Promise<LazPerf> {
   return (lazPerfPromise ??= createLazPerf({ locateFile: () => lazPerfWasmUrl }));
 }
 
-/** Lector HTTP por rangos de bytes (Range) para leer solo las partes pedidas del COPC. */
+/** HTTP byte-range reader to fetch only the requested parts of the COPC file. */
 function createRangeGetter(url: string) {
   return async (begin: number, end: number): Promise<Uint8Array> => {
     const res = await fetch(url, { headers: { Range: `bytes=${begin}-${end - 1}` } });
-    if (!res.ok) throw new Error(`Error HTTP ${res.status} al leer ${url}`);
+    if (!res.ok) throw new Error(`HTTP error ${res.status} while reading ${url}`);
     const bytes = new Uint8Array(await res.arrayBuffer());
     return res.status === 206 ? bytes : bytes.subarray(begin, end);
   };
 }
 
-/** Recorre recursivamente las páginas de jerarquía COPC para obtener todos los nodos. */
+/** Recursively traverses COPC hierarchy pages to retrieve all nodes. */
 async function loadAllNodes(
   getter: (begin: number, end: number) => Promise<Uint8Array>,
   page: Hierarchy.Page,
@@ -36,14 +36,14 @@ async function loadAllNodes(
   return out;
 }
 
-/** Descarga y decodifica un archivo .copc.laz nivel a nivel según el octree. */
+/** Downloads and decodes a .copc.laz file level by level according to the octree. */
 export async function loadCopc(url: string, options: CopcLoadOptions = {}): Promise<Point3D[]> {
   const groundAlign = options.groundAlign ?? true;
   const getter = createRangeGetter(url);
   const [lazPerf, copc] = await Promise.all([getLazPerf(), Copc.create(getter)]);
   const allNodes = await loadAllNodes(getter, copc.info.rootHierarchyPage);
 
-  // Agrupa los nodos por profundidad del octree (0 = resumen inicial, 1..N = más detalle)
+  // Group nodes by octree depth (0 = initial overview, 1..N = higher detail)
   const byDepth = new Map<number, Hierarchy.Node[]>();
   for (const [key, node] of Object.entries(allNodes)) {
     if (!node || node.pointCount === 0) continue;
@@ -90,7 +90,7 @@ export async function loadCopc(url: string, options: CopcLoadOptions = {}): Prom
   return points;
 }
 
-/** Cargador de nubes en formato Cloud Optimized Point Cloud (.copc.laz). */
+/** Loader for Cloud Optimized Point Cloud (.copc.laz) files. */
 export class CopcLoader implements PointCloudLoader {
   readonly id = 'copc';
 

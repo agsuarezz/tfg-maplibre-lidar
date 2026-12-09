@@ -2,8 +2,8 @@ import * as maplibregl from 'maplibre-gl';
 import type { LocalOrigin, Point3D, PreparedPointCloud } from './types';
 
 /**
- * Proyecta una nube de puntos WGS84 a desplazamientos Mercator Float32
- * relativos a un origen local común para evitar temblor de precisión (jittering).
+ * Projects a WGS84 point cloud into Float32 Mercator offsets
+ * relative to a common local origin to avoid precision jittering.
  */
 export function preparePointCloud(points: Point3D[], zOffset = 0): PreparedPointCloud {
   if (points.length === 0) {
@@ -64,8 +64,8 @@ export function preparePointCloud(points: Point3D[], zOffset = 0): PreparedPoint
 }
 
 /**
- * Traslada la matriz de cámara de MapLibre en Float64 al origen local de la nube
- * antes de convertirla a Float32Array para su uso en GPU.
+ * Translates the MapLibre camera matrix in Float64 to the cloud's local origin
+ * before converting it to a Float32Array for GPU use.
  */
 export function translateCameraMatrix(
   mainMatrix: ArrayLike<number>,

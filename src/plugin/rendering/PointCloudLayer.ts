@@ -20,11 +20,11 @@ precision mediump float;
 in vec3 v_color;
 out vec4 fragColor;
 void main() {
-  if (length(gl_PointCoord - 0.5) > 0.5) discard; // Puntos circulares en vez de cuadrados
+  if (length(gl_PointCoord - 0.5) > 0.5) discard; // Circular points instead of squares
   fragColor = vec4(v_color, 1.0);
 }`;
 
-/** Capa WebGL2 personalizada de MapLibre para renderizar nubes de puntos 3D en GPU. */
+/** Custom MapLibre WebGL2 layer for rendering 3D point clouds on the GPU. */
 export class PointCloudLayer implements maplibregl.CustomLayerInterface, PointCloudRenderer {
   readonly id: string;
   readonly type = 'custom' as const;
@@ -52,7 +52,7 @@ export class PointCloudLayer implements maplibregl.CustomLayerInterface, PointCl
     this.pointSize = pointSize;
   }
 
-  /** Recibe una nube ya proyectada por el Core y programa su subida a GPU. */
+  /** Receives a cloud already projected by the Core and schedules its GPU upload. */
   setPreparedCloud(cloud: PreparedPointCloud): void {
     this.origin = cloud.origin;
     this.pendingData = cloud.positions;
@@ -71,7 +71,7 @@ export class PointCloudLayer implements maplibregl.CustomLayerInterface, PointCl
     this.uMinZ = gl.getUniformLocation(this.program, 'u_minZ');
     this.uMaxZ = gl.getUniformLocation(this.program, 'u_maxZ');
 
-    // VAO propio para no ensuciar el estado WebGL2 interno de MapLibre
+    // Dedicated VAO to avoid polluting MapLibre's internal WebGL2 state
     this.vao = gl.createVertexArray();
     this.buffer = gl.createBuffer();
     gl.bindVertexArray(this.vao);

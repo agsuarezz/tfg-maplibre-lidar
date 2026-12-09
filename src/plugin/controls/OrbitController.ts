@@ -1,7 +1,7 @@
 import type * as maplibregl from 'maplibre-gl';
 import type { OrbitTarget } from '../core/types';
 
-/** Controlador de órbita 3D con el botón derecho alrededor del objetivo de la nube. */
+/** Right-click 3D orbit controller around the point cloud target. */
 export class OrbitController {
   private cleanup?: () => void;
 

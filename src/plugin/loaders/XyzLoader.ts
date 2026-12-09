@@ -1,6 +1,6 @@
 import type { Point3D, PointCloudLoadOptions, PointCloudLoader } from '../core/types';
 
-/** Parsea una nube de puntos ASCII en formato `lng lat z`. */
+/** Parses an ASCII point cloud in `lng lat z` format. */
 export function parseXYZ(text: string): Point3D[] {
   const points: Point3D[] = [];
   for (const raw of text.split(/\r?\n/)) {
@@ -14,14 +14,14 @@ export function parseXYZ(text: string): Point3D[] {
   return points;
 }
 
-/** Descarga y parsea una nube ASCII .xyz (lng lat z). */
+/** Downloads and parses an ASCII .xyz (lng lat z) point cloud. */
 export async function loadXYZ(url: string): Promise<Point3D[]> {
   const res = await fetch(url);
-  if (!res.ok) throw new Error(`No se pudo cargar ${url} (${res.status})`);
+  if (!res.ok) throw new Error(`Failed to load ${url} (${res.status})`);
   return parseXYZ(await res.text());
 }
 
-/** Cargador de nubes en texto plano (.xyz / .txt). */
+/** Loader for plain-text point clouds (.xyz / .txt). */
 export class XyzLoader implements PointCloudLoader {
   readonly id = 'xyz';
 
