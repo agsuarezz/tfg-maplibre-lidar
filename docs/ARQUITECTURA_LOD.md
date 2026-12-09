@@ -1,84 +1,85 @@
-# Plan de Arquitectura y Pasos para LOD Dinámico (COPC + MapLibre)
+# Architecture Plan and Steps for Dynamic LOD (COPC + MapLibre)
 
-Este documento define la refactorización arquitectónica previa necesaria para pasar de una carga monolítica completa a un sistema de **LOD por nodos del octree** basado en el combo **Visibilidad 3D + Ratio Diagonal/Distancia (`D / d`) + Presupuesto de Puntos (`Point Budget` + LRU)**.
-
----
-
-## 1. Diagnóstico de la arquitectura actual
-
-Actualmente el flujo está acoplado en un único array plano y un único buffer WebGL:
-
-- **`src/plugin/CopcLoader.ts`**: `loadCopc()` llama a `loadAllNodes()` para recorrer toda la jerarquía y descarga secuencia a secuencia **todos** los niveles (`0..N`), acumulándolos en un único `Point3D[]`.
-- **`src/plugin/PointCloudLayer.ts`**: `setPoints()` recalcula el centroide y sube un único `Float32Array` a un solo `WebGLBuffer` (`gl.bufferData`), dibujando siempre la totalidad de puntos con un único `gl.drawArrays`.
-- **`src/plugin/MiniLidarPlugin.ts`**: en cada nivel `onProgress` vuelve a llamar a `this.loadPoints(pts, false)`, re-proyectando y re-subiendo toda la nube acumulada.
-
-**Por qué esto impide hacer LOD y borrar puntos no visibles:**
-1. No existe granularidad por nodo ni en CPU ni en GPU (`WebGLBuffer`).
-2. No se guardan las cajas envolventes (AABB) de los nodos del octree para evaluar visibilidad o distancia.
-3. Si se descarga todo en un solo buffer, no se puede dejar de dibujar ni liberar VRAM de un nodo concreto al hacer zoom o mover la cámara.
+This document defines the architectural refactoring required to move from a monolithic full-cloud load to an **octree node-based LOD** system built around **3D Visibility + Diagonal/Distance Ratio (`D / d`) + Point Budget (`Point Budget` + LRU)**.
 
 ---
 
-## 2. Arquitectura objetivo (módulos desacoplados)
+## 1. Diagnosis of the Current Architecture
 
-La idea es dividir el flujo en 4 piezas pequeñas con contratos claros para poder cambiar el criterio de LOD o añadir impostores/props/precarga más adelante sin reescribir el renderizador ni el loader:
+Currently, the pipeline is coupled into a single flat array and a single WebGL buffer:
+
+- **`src/plugin/CopcLoader.ts`**: `loadCopc()` calls `loadAllNodes()` to traverse the entire hierarchy and sequentially downloads **all** levels (`0..N`), accumulating them into a single `Point3D[]`.
+- **`src/plugin/PointCloudLayer.ts`**: `setPoints()` recalculates the centroid and uploads a single `Float32Array` to a single `WebGLBuffer` (`gl.bufferData`), always drawing all points with a single `gl.drawArrays`.
+- **`src/plugin/MiniLidarPlugin.ts`**: on each `onProgress` level, it calls `this.loadPoints(pts, false)` again, re-projecting and re-uploading the entire accumulated point cloud.
+
+**Why this prevents LOD and removing non-visible points:**
+1. There is no per-node granularity on either CPU or GPU (`WebGLBuffer`).
+2. Octree node bounding boxes (AABBs) are not stored to evaluate visibility or distance.
+3. Because everything is downloaded into a single buffer, it is impossible to stop drawing or free VRAM for a specific node when zooming or moving the camera.
+
+---
+
+## 2. Target Architecture (Decoupled Modules)
+
+The goal is to split the pipeline into 4 small pieces with clear contracts so we can change the LOD criterion or add impostors/props/prefetching later without rewriting the renderer or the loader:
 
 ```text
-  Cámara MapLibre (mainMatrix, cameraPos, zoom)
-                      │
-                      ▼
-            ┌──────────────────┐
-            │   LodSelector    │  ◄── Puro / sin WebGL ni HTTP
-            │ (Visibilidad +   │      Fácil de cambiar o testear
-            │  D/d + Budget)   │
-            └────────┬─────────┘
-                     │  { renderKeys, loadKeys, evictKeys }
-         ┌───────────┴───────────┐
-         ▼                       ▼
-┌─────────────────┐     ┌──────────────────┐
-│   CopcSession   │     │ PointCloudLayer  │
-│ (Streaming por  │────▶│ (Caché GPU LRU   │
-│  nodo + Abort)  │     │  1 buffer/nodo)  │
-└─────────────────┘     └──────────────────┘
+  MapLibre Camera (mainMatrix, cameraPos, zoom)
+                       │
+                       ▼
+             ┌──────────────────┐
+             │   LodSelector    │  ◄── Pure / no WebGL or HTTP
+             │ (Visibility +    │      Easy to change or test
+             │  D/d + Budget)   │
+             └────────┬─────────┘
+                      │  { renderKeys, loadKeys, evictKeys }
+          ┌───────────┴───────────┐
+          ▼                       ▼
+ ┌─────────────────┐     ┌──────────────────┐
+ │   CopcSession   │     │ PointCloudLayer  │
+ │ (Per-node       │────▶│ (GPU LRU Cache   │
+ │  streaming +    │     │  1 buffer/node)  │
+ │  Abort)         │     │                  │
+ └─────────────────┘     └──────────────────┘
 ```
 
-### Contratos de datos recomendados
+### Recommended Data Contracts
 
 ```ts
 export interface OctreeNodeMeta {
   key: string;              // "depth-x-y-z"
   depth: number;
   pointCount: number;
-  /** Centro del nodo en Mercator relativo al origen común de la nube */
+  /** Node center in Mercator space relative to the cloud's common origin */
   center: [number, number, number];
-  /** Esquinas min/max en Mercator relativo al origen común */
+  /** Min/max corners in Mercator space relative to the common origin */
   min: [number, number, number];
   max: [number, number, number];
-  /** Diagonal 3D del nodo en espacio Mercator relativo */
+  /** 3D diagonal of the node in relative Mercator space */
   diagonal: number;
-  /** Espaciado aproximado entre puntos de este nivel (en metros) */
+  /** Approximate spacing between points at this level (in meters) */
   spacing: number;
   children: string[];
 }
 ```
 
-> **Punto clave:** fijar un **único `origin` (`MercatorCoordinate`) global** para toda la nube (calculado a partir de la cabecera/cubo COPC) desde el principio. Así no hay que recalcular posiciones de los nodos ya subidos cuando llegan nodos nuevos.
+> **Key point:** fix a **single global `origin` (`MercatorCoordinate`)** for the entire cloud (computed from the COPC header/cube) right from the start. That way, already-uploaded node positions never have to be recalculated when new nodes arrive.
 
 ---
 
-## 3. Pasos de implementación sobre la arquitectura
+## 3. Implementation Steps on the Architecture
 
-### Paso 1 — Extraer el catálogo del octree COPC sin descargar puntos (`CopcLoader.ts`)
-- [ ] Separar la inicialización de la descarga de puntos en una clase o sesión (`CopcSession` / `CopcStreamingSource`).
-- [ ] En `init()`:
-  - Abrir el archivo con `Copc.create(getter)` y obtener `copc.info` (cubo raíz `cube` y `spacing` raíz), `wkt` y `baseZ` (si `groundAlign` está activo).
-  - Calcular el **origen Mercator único** (`origin`) a partir del centro de `copc.info.cube` reproyectado a WGS84.
-  - Construir la jerarquía de `OctreeNodeMeta` para los nodos (`key`, `depth`, `pointCount`, `children`, `min`, `max`, `center`, `diagonal`, `spacing`).
-  - *(Mejora opcional posterior: cargar las subpáginas `Hierarchy.Page` bajo demanda en lugar de `loadAllNodes` al inicio).*
-- [ ] Exponer un método unitario `loadNode(key, signal?: AbortSignal): Promise<Float32Array>` que descargue y decodifique **solo** ese nodo con `Copc.loadPointDataView`, reproyecte sus puntos con `proj4` y devuelva un `Float32Array` ya en coordenadas Mercator relativas a `origin` (stride 3: `dx, dy, dz`).
+### Step 1 — Extract the COPC octree catalog without downloading points (`CopcLoader.ts`)
+- [ ] Separate initialization from point downloading into a class or session (`CopcSession` / `CopcStreamingSource`).
+- [ ] In `init()`:
+  - Open the file with `Copc.create(getter)` and obtain `copc.info` (root `cube` and root `spacing`), `wkt`, and `baseZ` (if `groundAlign` is enabled).
+  - Compute the **single Mercator origin** (`origin`) from the center of `copc.info.cube` reprojected to WGS84.
+  - Build the `OctreeNodeMeta` hierarchy for the nodes (`key`, `depth`, `pointCount`, `children`, `min`, `max`, `center`, `diagonal`, `spacing`).
+  - *(Optional later improvement: load `Hierarchy.Page` subpages on demand instead of calling `loadAllNodes` upfront).*
+- [ ] Expose a unit method `loadNode(key, signal?: AbortSignal): Promise<Float32Array>` that downloads and decodes **only** that node with `Copc.loadPointDataView`, reprojects its points with `proj4`, and returns a `Float32Array` already in Mercator coordinates relative to `origin` (stride 3: `dx, dy, dz`).
 
-### Paso 2 — Refactorizar `PointCloudLayer.ts` a gestión multi-nodo + LRU
-- [ ] Reemplazar el `buffer` y `vao` únicos por un diccionario de nodos en GPU:
+### Step 2 — Refactor `PointCloudLayer.ts` to multi-node management + LRU
+- [ ] Replace the single `buffer` and `vao` with a dictionary of GPU nodes:
   ```ts
   interface GpuNode {
     key: string;
@@ -88,50 +89,50 @@ export interface OctreeNodeMeta {
     lastUsedFrame: number;
   }
   ```
-- [ ] Añadir métodos granulares en `PointCloudLayer`:
-  - `upsertNode(key: string, data: Float32Array, pointCount: number)`: crea su VAO/VBO, sube los datos con `gl.bufferData(..., gl.STATIC_DRAW)` y registra `lastUsedFrame`.
-  - `setActiveNodes(keys: string[])`: define el subconjunto exacto de nodos que se dibujará en el frame actual (actualizando `lastUsedFrame`).
-  - `evictNodes(keys: string[])` o `trimToBudget(maxPoints: number, protectedKeys: Set<string>)`: ordena por `lastUsedFrame` ascendente los nodos no activos y libera memoria real con `gl.deleteBuffer` y `gl.deleteVertexArray`.
-- [ ] En `render()`:
-  - Iterar solo sobre `activeNodes` presentes en el `Map` de GPU y ejecutar `gl.drawArrays(gl.POINTS, 0, node.pointCount)` para cada uno.
-  - Mantener el cálculo global de `minZ` / `maxZ` desde la cabecera COPC (o acumulado) para que la rampa de color por elevación sea estable y no cambie al aparecer/desaparecer nodos.
+- [ ] Add granular methods in `PointCloudLayer`:
+  - `upsertNode(key: string, data: Float32Array, pointCount: number)`: creates its VAO/VBO, uploads data with `gl.bufferData(..., gl.STATIC_DRAW)`, and records `lastUsedFrame`.
+  - `setActiveNodes(keys: string[])`: sets the exact subset of nodes to draw on the current frame (updating `lastUsedFrame`).
+  - `evictNodes(keys: string[])` or `trimToBudget(maxPoints: number, protectedKeys: Set<string>)`: sorts inactive nodes by ascending `lastUsedFrame` and frees actual GPU memory with `gl.deleteBuffer` and `gl.deleteVertexArray`.
+- [ ] In `render()`:
+  - Iterate only over `activeNodes` present in the GPU `Map` and run `gl.drawArrays(gl.POINTS, 0, node.pointCount)` for each.
+  - Keep a global `minZ` / `maxZ` from the COPC header (or accumulated) so the elevation color ramp stays stable and does not shift as nodes appear or disappear.
 
-### Paso 3 — Implementar el `LodSelector` desacoplado (`src/plugin/LodSelector.ts`)
-Crear un módulo puro (sin dependencias de DOM, HTTP ni WebGL) que reciba el árbol de nodos, el estado de cámara y las opciones de LOD, y devuelva:
-- `renderKeys`: nodos que deben dibujarse en este frame.
-- `loadKeys`: nodos necesarios que aún no están en GPU (ordenados por prioridad).
-- `evictKeys`: nodos en GPU que ya superan el presupuesto y pueden borrarse.
+### Step 3 — Implement the decoupled `LodSelector` (`src/plugin/LodSelector.ts`)
+Create a pure module (with no DOM, HTTP, or WebGL dependencies) that takes the node tree, camera state, and LOD options, and returns:
+- `renderKeys`: nodes to draw on this frame.
+- `loadKeys`: needed nodes not yet on the GPU (sorted by priority).
+- `evictKeys`: nodes on the GPU that exceed the budget and can be evicted.
 
-Secuencia dentro del selector:
-1. **Visibilidad 3D (Culling en NDC):** proyectar las 8 esquinas `[min/max]` del nodo con `mainMatrix` (trasladada a `origin` igual que en `render()`). Si todas quedan fuera del mismo plano de recorte (`x < -1`, `x > 1`, `y < -1`, `y > 1`, `z < -1` o `z > 1`), descartar el nodo y toda su rama.
-2. **Criterio LOD (#3 — Diagonal / Distancia):** calcular la distancia `d` desde la posición de cámara (en el mismo espacio Mercator relativo) al centro del nodo.
-   - Si `node.diagonal / d > detailThreshold` (ej. `0.5`–`1.0`) y tiene hijos, **evaluar sus hijos**.
-   - *(Refinamiento opcional con #2)*: cortar también si `node.spacing <= minPixelSpacing * metersPerPixel`.
-   - En caso contrario, seleccionar este nodo como hoja visual para esta vista.
-   - *(Nota práctica)*: mientras los hijos aún se están descargando, mantener temporalmente al padre en `renderKeys` para evitar huecos visuales (*LOD fallback*).
-3. **Presupuesto (#4 — Point Budget):** ordenar los nodos seleccionados por prioridad (`diagonal / d` descendente, o distancia ascendente) e ir aceptando hasta sumar `pointBudget` (ej. `500_000` o `1_000_000` puntos).
+Sequence inside the selector:
+1. **3D Visibility (NDC Culling):** project the 8 `[min/max]` corners of the node with `mainMatrix` (translated to `origin` just as in `render()`). If all corners lie outside the same clip plane (`x < -1`, `x > 1`, `y < -1`, `y > 1`, `z < -1`, or `z > 1`), discard the node and its entire branch.
+2. **LOD Criterion (#3 — Diagonal / Distance):** compute the distance `d` from the camera position (in the same relative Mercator space) to the node center.
+   - If `node.diagonal / d > detailThreshold` (e.g. `0.5`–`1.0`) and it has children, **evaluate its children**.
+   - *(Optional refinement with #2)*: also stop refining if `node.spacing <= minPixelSpacing * metersPerPixel`.
+   - Otherwise, select this node as the visual leaf for this view.
+   - *(Practical note)*: while children are still downloading, temporarily keep the parent in `renderKeys` to avoid visual holes (*LOD fallback*).
+3. **Budget (#4 — Point Budget):** sort selected nodes by priority (descending `diagonal / d` or ascending distance) and accept nodes until reaching `pointBudget` (e.g. `500_000` or `1_000_000` points).
 
-### Paso 4 — Orquestación y cola de descargas en `MiniLidarPlugin.ts`
-- [ ] Reemplazar la carga única inicial por un bucle de actualización ligado a los eventos de MapLibre (`move`, `moveend`, `zoom`) con un *throttle* corto (ej. 50–100 ms) para no recalcular en exceso.
-- [ ] Gestionar una cola de descargas activas con concurrencia limitada (ej. máximo 4–6 peticiones HTTP Range simultáneas):
-  - Si un nodo en cola deja de estar en `loadKeys` tras un movimiento rápido de cámara, cancelar su `fetch` con `AbortController`.
-  - Si un nodo en descarga termina y sigue siendo relevante, subirlo con `layer.upsertNode(...)` y llamar a `map.triggerRepaint()`.
-- [ ] Actualizar el contador de la UI para mostrar información útil de depuración y benchmark:
-  - Puntos dibujados en pantalla vs. puntos totales en caché GPU / nodos activos.
+### Step 4 — Orchestration and download queue in `MiniLidarPlugin.ts`
+- [ ] Replace the single initial load with an update loop tied to MapLibre events (`move`, `moveend`, `zoom`) with a short *throttle* (e.g. 50–100 ms) to avoid excessive recalculation.
+- [ ] Manage an active download queue with bounded concurrency (e.g. max 4–6 concurrent HTTP Range requests):
+  - If a queued node is no longer in `loadKeys` after a fast camera movement, cancel its `fetch` with `AbortController`.
+  - If an in-flight node finishes and is still relevant, upload it with `layer.upsertNode(...)` and call `map.triggerRepaint()`.
+- [ ] Update the UI counter to show useful debugging and benchmark info:
+  - Points rendered on screen vs. total points in GPU cache / active nodes.
 
-### Paso 5 — Validación y métricas (TFG)
-- [ ] Verificar que al hacer *pan* o *zoom in/out* sobre `/eii-ulpgc.copc.laz`:
-  - Los nodos fuera de pantalla dejan de dibujarse inmediatamente.
-  - Al superar el `pointBudget`, los nodos más antiguos fuera de vista se eliminan de GPU (`gl.deleteBuffer`) sin parpadeos.
-  - No hay fugas de VAO/VBO al desmontar el control (`onRemove`).
-- [ ] Medir tiempos de selección de LOD, número de peticiones Range, memoria de buffers activos y FPS frente a la versión sin LOD.
+### Step 5 — Validation and metrics (Thesis / TFG)
+- [ ] Verify that when panning or zooming in/out over `/eii-ulpgc.copc.laz`:
+  - Off-screen nodes stop being drawn immediately.
+  - When exceeding `pointBudget`, the oldest out-of-view nodes are evicted from GPU (`gl.deleteBuffer`) without flickering.
+  - There are no VAO/VBO leaks when unmounting the control (`onRemove`).
+- [ ] Measure LOD selection time, number of Range requests, active buffer memory, and FPS compared to the non-LOD version.
 
 ---
 
-## 4. Cómo prepara esta arquitectura las fases futuras
+## 4. How This Architecture Prepares Future Phases
 
-Una vez completados los pasos 1–5, las siguientes ampliaciones encajan sin rehacer el núcleo:
+Once Steps 1–5 are complete, the following extensions fit cleanly without rewriting the core:
 
-- **Zonas precargadas (*Prefetch / Pinned*):** añadir un conjunto `pinnedKeys` protegido frente al LRU y una segunda cola de baja prioridad para nodos vecinos al frustum cuando no queden `loadKeys` visibles pendientes.
-- **Impostores:** en `LodSelector`, los nodos descartados para puntos por baja prioridad (`diagonal / d` bajo o fuera del `pointBudget`) pasan a `impostorKeys`; `PointCloudLayer` los dibuja con una pasada ligera (quads/splats) en vez de `gl.POINTS`.
-- **Props 3D:** incluir elementos no-LiDAR en el cálculo de presupuesto y prioridad por distancia dentro del mismo planificador de escena.
+- **Prefetched / Pinned zones:** add a `pinnedKeys` set protected from LRU eviction and a second low-priority queue for nodes neighboring the frustum when no visible `loadKeys` remain pending.
+- **Impostors:** in `LodSelector`, nodes skipped for point rendering due to low priority (low `diagonal / d` or outside `pointBudget`) move into `impostorKeys`; `PointCloudLayer` draws them with a lightweight pass (quads/splats) instead of `gl.POINTS`.
+- **3D Props:** include non-LiDAR elements in the same distance-priority and budget calculation inside the scene planner.
