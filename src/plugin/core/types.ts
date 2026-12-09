@@ -45,16 +45,39 @@ export interface PointCloudLoader {
   load(url: string, options?: PointCloudLoadOptions): Promise<Point3D[]>;
 }
 
-/** Minimal rendering contract for prepared point clouds (ISP / DIP). */
+/** Rendering contract for single-buffer and multi-node point clouds (ISP / DIP). */
 export interface PointCloudRenderer {
   readonly id: string;
   visible: boolean;
   pointSize: number;
   setPreparedCloud(cloud: PreparedPointCloud): void;
+  setCloudMetadata(origin: LocalOrigin, minZ: number, maxZ: number): void;
+  upsertNode(node: LoadedNodeData): void;
+  setActiveNodes(keys: string[]): void;
+  hasNode(key: string): boolean;
+  clearNodes(): void;
+  getRenderedPointCount(): number;
 }
 
 /** Target point used to orbit the camera around the cloud. */
 export interface OrbitTarget {
   center: [number, number];
   elevation: number;
+}
+
+/** Spatial metadata for an octree node in Mercator space relative to the common origin */
+export interface OctreeNodeMeta {
+  key: string;
+  depth: number;
+  pointCount: number;
+  center: [number, number, number];
+  diagonal: number;
+  children: string[];
+}
+
+/** Projected Float32 point data for a single downloaded octree node */
+export interface LoadedNodeData {
+  key: string;
+  positions: Float32Array;
+  pointCount: number;
 }

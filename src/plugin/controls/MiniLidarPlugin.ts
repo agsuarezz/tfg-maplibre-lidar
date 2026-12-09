@@ -1,13 +1,14 @@
 import type * as maplibregl from 'maplibre-gl';
 import { LoaderRegistry } from '../core/LoaderRegistry';
-import { preparePointCloud } from '../core/MercatorCore';
+import { selectLodNodes } from '../core/LodSelector';
+import { getCameraRelativePosition, preparePointCloud } from '../core/MercatorCore';
 import type {
   Point3D,
   PointCloudLoadOptions,
   PointCloudLoader,
   PointCloudRenderer,
 } from '../core/types';
-import { CopcLoader } from '../loaders/CopcLoader';
+import { CopcLoader, CopcSession } from '../loaders/CopcLoader';
 import { XyzLoader } from '../loaders/XyzLoader';
 import { PointCloudLayer } from '../rendering/PointCloudLayer';
 import { OrbitController } from './OrbitController';
@@ -17,23 +18,37 @@ export type MapLibrePointCloudRenderer = PointCloudRenderer & maplibregl.CustomL
 export interface MiniLidarOptions {
   layerId?: string;
   pointSize?: number;
+  /** Refine an octree node when `node.diagonal / distance > detailThreshold` (default: 0.5). */
+  detailThreshold?: number;
+  /** Maximum number of concurrent HTTP Range node downloads (default: 4). */
+  maxConcurrentLoads?: number;
   renderer?: MapLibrePointCloudRenderer;
   loaders?: PointCloudLoader[];
   registry?: LoaderRegistry;
   orbitController?: OrbitController;
 }
 
-/** MapLibre control that coordinates multi-format loading, the spatial Core, and the renderer. */
+/** MapLibre control that coordinates multi-format loading, diagonal/distance LOD, and the renderer. */
 export class MiniLidarPlugin implements maplibregl.IControl {
   private map?: maplibregl.Map;
   private readonly renderer: MapLibrePointCloudRenderer;
   private readonly registry: LoaderRegistry;
   private readonly orbit: OrbitController;
+  private readonly detailThreshold: number;
+  private readonly maxConcurrentLoads: number;
+
   private container?: HTMLDivElement;
   private countEl?: HTMLDivElement;
   private toggleBtn?: HTMLButtonElement;
   private center: [number, number] | null = null;
   private centerZ = 0;
+
+  private session: CopcSession | null = null;
+  private sessionToken = 0;
+  private readonly inFlight = new Set<string>();
+  private loadQueue: string[] = [];
+  private lodTimer: number | null = null;
+  private readonly onCameraMove = () => this.scheduleLodUpdate();
 
   constructor(options: MiniLidarOptions = {}) {
     this.renderer =
@@ -44,6 +59,8 @@ export class MiniLidarPlugin implements maplibregl.IControl {
       for (const loader of options.loaders) this.registry.register(loader);
     }
     this.orbit = options.orbitController ?? new OrbitController();
+    this.detailThreshold = options.detailThreshold ?? 0.5;
+    this.maxConcurrentLoads = options.maxConcurrentLoads ?? 4;
   }
 
   onAdd(map: maplibregl.Map): HTMLElement {
@@ -54,6 +71,9 @@ export class MiniLidarPlugin implements maplibregl.IControl {
     if (map.isStyleLoaded()) addLayer();
     else map.once('load', addLayer);
 
+    map.on('move', this.onCameraMove);
+    map.on('moveend', this.onCameraMove);
+
     this.orbit.attach(map, () =>
       this.center ? { center: this.center, elevation: this.centerZ } : null
     );
@@ -62,7 +82,7 @@ export class MiniLidarPlugin implements maplibregl.IControl {
       'flex:1;width:auto;height:auto;padding:3px 6px;border:1px solid #cbd5e1;border-radius:4px;font-size:11px;cursor:pointer;';
     const box = document.createElement('div');
     box.className = 'maplibregl-ctrl maplibregl-ctrl-group';
-    box.style.cssText = 'padding:8px 10px;font:12px/1.4 system-ui,sans-serif;min-width:145px;';
+    box.style.cssText = 'padding:8px 10px;font:12px/1.4 system-ui,sans-serif;min-width:165px;';
     box.innerHTML =
       '<div style="font-weight:700;margin-bottom:2px;">Mini LiDAR</div>' +
       '<div data-count style="color:#475569;margin-bottom:6px;">Loading...</div>' +
@@ -83,6 +103,9 @@ export class MiniLidarPlugin implements maplibregl.IControl {
   }
 
   onRemove(): void {
+    this.stopStreamingSession();
+    this.map?.off('move', this.onCameraMove);
+    this.map?.off('moveend', this.onCameraMove);
     this.orbit.detach();
     if (this.map?.getLayer(this.renderer.id)) this.map.removeLayer(this.renderer.id);
     this.container?.remove();
@@ -97,6 +120,7 @@ export class MiniLidarPlugin implements maplibregl.IControl {
 
   /** Prepares points in the spatial Core, sends them to the renderer, and updates the 3D center. */
   loadPoints(points: Point3D[], flyTo = false, zOffset = 0): void {
+    this.stopStreamingSession();
     const prepared = preparePointCloud(points, zOffset);
     this.renderer.setPreparedCloud(prepared);
     if (this.countEl) this.countEl.textContent = `${prepared.pointCount.toLocaleString('en-US')} points`;
@@ -111,29 +135,20 @@ export class MiniLidarPlugin implements maplibregl.IControl {
     else this.map?.jumpTo({ center: this.center, elevation: this.centerZ });
   }
 
-  /** Loads any format supported by the LoaderRegistry. */
+  /** Loads any supported format; uses diagonal/distance LOD streaming automatically for COPC files. */
   async load(url: string, flyTo = true, options: PointCloudLoadOptions = {}): Promise<void> {
-    const zOffset = options.zOffset ?? 0;
-    let receivedProgress = false;
-    const points = await this.registry.load(url, {
-      ...options,
-      onProgress: (pts, depth) => {
-        receivedProgress = true;
-        this.loadPoints(pts, false, zOffset);
-        if (this.countEl) {
-          this.countEl.textContent = `${pts.length.toLocaleString('en-US')} points (LOD ${depth})`;
-        }
-        options.onProgress?.(pts, depth);
-      },
-    });
+    const isCopc =
+      options.format === 'copc' || (!options.format && /\.copc\.laz(\?.*)?$/i.test(url));
 
-    if (!receivedProgress) {
-      this.loadPoints(points, flyTo, zOffset);
+    if (isCopc) {
+      await this.loadCopcLod(url, flyTo, options);
       return;
     }
 
-    if (this.countEl) this.countEl.textContent = `${points.length.toLocaleString('en-US')} points`;
-    if (flyTo) this.flyToCloud();
+    this.stopStreamingSession();
+    const zOffset = options.zOffset ?? 0;
+    const points = await this.registry.load(url, options);
+    this.loadPoints(points, flyTo, zOffset);
   }
 
   /** Downloads and parses an ASCII .xyz (lng lat z) point cloud. */
@@ -141,18 +156,118 @@ export class MiniLidarPlugin implements maplibregl.IControl {
     await this.load(url, flyTo, { format: 'xyz' });
   }
 
-  /** Progressively downloads and renders a .copc.laz file by level of detail (LOD). */
+  /** Opens a .copc.laz file and streams nodes dynamically using diagonal/distance LOD. */
   async loadCopc(
     url: string,
     flyTo = true,
     options: Omit<PointCloudLoadOptions, 'onProgress' | 'format'> = {}
   ): Promise<void> {
-    await this.load(url, flyTo, { ...options, format: 'copc' });
+    await this.loadCopcLod(url, flyTo, options);
   }
 
   flyToCloud(): void {
     if (this.map && this.center) {
       this.map.flyTo({ center: this.center, elevation: this.centerZ, zoom: 17.8, pitch: 58, bearing: -25 });
+    }
+  }
+
+  private async loadCopcLod(
+    url: string,
+    flyTo: boolean,
+    options: PointCloudLoadOptions
+  ): Promise<void> {
+    this.stopStreamingSession();
+    const token = this.sessionToken;
+    if (this.countEl) this.countEl.textContent = 'Opening COPC...';
+
+    const session = await CopcSession.open(url, {
+      groundAlign: options.groundAlign,
+      zOffset: options.zOffset,
+    });
+
+    // Ignore if another cloud started loading or the control was removed while opening
+    if (token !== this.sessionToken) return;
+
+    this.session = session;
+    this.renderer.clearNodes();
+    this.renderer.setCloudMetadata(session.origin, session.minZ, session.maxZ);
+    this.center = [session.origin.lng, session.origin.lat];
+    this.centerZ = session.origin.meanZ;
+
+    if (flyTo) this.flyToCloud();
+    else this.map?.jumpTo({ center: this.center, elevation: this.centerZ });
+
+    this.updateLod();
+  }
+
+  private scheduleLodUpdate(): void {
+    if (!this.session || this.lodTimer !== null) return;
+    this.lodTimer = window.setTimeout(() => {
+      this.lodTimer = null;
+      this.updateLod();
+    }, 80);
+  }
+
+  private updateLod(): void {
+    if (!this.session || !this.map) return;
+
+    const cameraPos = getCameraRelativePosition(this.map, this.session.origin);
+    const { renderKeys, loadKeys } = selectLodNodes({
+      nodes: this.session.nodes,
+      rootKey: this.session.rootKey,
+      cameraPos,
+      isNodeLoaded: (key) => this.renderer.hasNode(key),
+      detailThreshold: this.detailThreshold,
+    });
+
+    this.renderer.setActiveNodes(renderKeys);
+    this.loadQueue = loadKeys.filter((key) => !this.inFlight.has(key));
+    this.updateCounter(renderKeys.length);
+    this.pumpDownloadQueue();
+  }
+
+  private pumpDownloadQueue(): void {
+    const session = this.session;
+    if (!session) return;
+    const token = this.sessionToken;
+
+    while (this.inFlight.size < this.maxConcurrentLoads && this.loadQueue.length > 0) {
+      const key = this.loadQueue.shift()!;
+      if (this.inFlight.has(key) || this.renderer.hasNode(key)) continue;
+
+      this.inFlight.add(key);
+      session
+        .loadNode(key)
+        .then((nodeData) => {
+          if (token !== this.sessionToken) return;
+          this.renderer.upsertNode(nodeData);
+          this.updateLod();
+        })
+        .catch((err) => {
+          console.error(`Error loading COPC node ${key}:`, err);
+        })
+        .finally(() => {
+          this.inFlight.delete(key);
+          if (token === this.sessionToken) this.pumpDownloadQueue();
+        });
+    }
+  }
+
+  private updateCounter(activeNodeCount: number): void {
+    if (!this.countEl || !this.session) return;
+    const pts = this.renderer.getRenderedPointCount().toLocaleString('en-US');
+    const totalNodes = this.session.nodes.size;
+    this.countEl.textContent = `${pts} pts (${activeNodeCount}/${totalNodes} nodes)`;
+  }
+
+  private stopStreamingSession(): void {
+    this.sessionToken++;
+    this.session = null;
+    this.loadQueue = [];
+    this.inFlight.clear();
+    if (this.lodTimer !== null) {
+      window.clearTimeout(this.lodTimer);
+      this.lodTimer = null;
     }
   }
 }

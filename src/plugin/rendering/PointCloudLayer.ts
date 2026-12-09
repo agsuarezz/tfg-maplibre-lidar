@@ -1,6 +1,11 @@
 import type * as maplibregl from 'maplibre-gl';
 import { translateCameraMatrix } from '../core/MercatorCore';
-import type { LocalOrigin, PointCloudRenderer, PreparedPointCloud } from '../core/types';
+import type {
+  LoadedNodeData,
+  LocalOrigin,
+  PointCloudRenderer,
+  PreparedPointCloud,
+} from '../core/types';
 
 const VERTEX_SHADER = `#version 300 es
 in vec3 a_pos;
@@ -24,7 +29,13 @@ void main() {
   fragColor = vec4(v_color, 1.0);
 }`;
 
-/** Custom MapLibre WebGL2 layer for rendering 3D point clouds on the GPU. */
+interface GpuNode {
+  vao: WebGLVertexArrayObject;
+  buffer: WebGLBuffer;
+  pointCount: number;
+}
+
+/** Custom MapLibre WebGL2 layer for rendering single-buffer or multi-node 3D point clouds on the GPU. */
 export class PointCloudLayer implements maplibregl.CustomLayerInterface, PointCloudRenderer {
   readonly id: string;
   readonly type = 'custom' as const;
@@ -34,64 +45,123 @@ export class PointCloudLayer implements maplibregl.CustomLayerInterface, PointCl
 
   private map?: maplibregl.Map;
   private program: WebGLProgram | null = null;
-  private vao: WebGLVertexArrayObject | null = null;
-  private buffer: WebGLBuffer | null = null;
+  private aPos = -1;
   private uMatrix: WebGLUniformLocation | null = null;
   private uPointSize: WebGLUniformLocation | null = null;
   private uMinZ: WebGLUniformLocation | null = null;
   private uMaxZ: WebGLUniformLocation | null = null;
+
   private origin: LocalOrigin | null = null;
-  private pendingData: Float32Array | null = null;
-  private needsUpload = false;
-  private pointCount = 0;
   private minZ = 0;
   private maxZ = 0;
+
+  private readonly gpuNodes = new Map<string, GpuNode>();
+  private readonly pendingUploads = new Map<string, LoadedNodeData>();
+  private readonly staleNodes: GpuNode[] = [];
+  private activeKeys: string[] = [];
 
   constructor(id = 'mini-lidar-layer', pointSize = 5) {
     this.id = id;
     this.pointSize = pointSize;
   }
 
-  /** Receives a cloud already projected by the Core and schedules its GPU upload. */
+  /** Receives a single cloud already projected by the Core (keeps compatibility with non-LOD loaders). */
   setPreparedCloud(cloud: PreparedPointCloud): void {
+    this.clearNodes();
     this.origin = cloud.origin;
-    this.pendingData = cloud.positions;
-    this.pointCount = cloud.pointCount;
     this.minZ = cloud.minZ;
     this.maxZ = cloud.maxZ;
-    this.needsUpload = true;
+    if (cloud.pointCount > 0 && cloud.origin) {
+      this.upsertNode({
+        key: '__single__',
+        positions: cloud.positions,
+        pointCount: cloud.pointCount,
+      });
+      this.setActiveNodes(['__single__']);
+    }
     this.map?.triggerRepaint();
+  }
+
+  /** Sets the fixed origin and global elevation range shared by all octree nodes. */
+  setCloudMetadata(origin: LocalOrigin, minZ: number, maxZ: number): void {
+    this.origin = origin;
+    this.minZ = minZ;
+    this.maxZ = maxZ;
+    this.map?.triggerRepaint();
+  }
+
+  /** Queues an octree node for GPU upload on the next render frame. */
+  upsertNode(node: LoadedNodeData): void {
+    this.pendingUploads.set(node.key, node);
+    this.map?.triggerRepaint();
+  }
+
+  /** Defines the exact subset of node keys to draw on each frame. */
+  setActiveNodes(keys: string[]): void {
+    this.activeKeys = [...keys];
+    this.map?.triggerRepaint();
+  }
+
+  /** Returns true if the node is already uploaded to GPU or queued for upload. */
+  hasNode(key: string): boolean {
+    return this.gpuNodes.has(key) || this.pendingUploads.has(key);
+  }
+
+  /** Clears all active and cached nodes and schedules WebGL cleanup on the next render pass. */
+  clearNodes(): void {
+    for (const node of this.gpuNodes.values()) {
+      this.staleNodes.push(node);
+    }
+    this.gpuNodes.clear();
+    this.pendingUploads.clear();
+    this.activeKeys = [];
+    this.map?.triggerRepaint();
+  }
+
+  /** Returns the total number of points across currently active loaded nodes. */
+  getRenderedPointCount(): number {
+    let total = 0;
+    for (const key of this.activeKeys) {
+      const gpuNode = this.gpuNodes.get(key);
+      if (gpuNode) {
+        total += gpuNode.pointCount;
+      } else {
+        const pending = this.pendingUploads.get(key);
+        if (pending) total += pending.pointCount;
+      }
+    }
+    return total;
   }
 
   onAdd(map: maplibregl.Map, gl: WebGL2RenderingContext): void {
     this.map = map;
     this.program = createProgram(gl, VERTEX_SHADER, FRAGMENT_SHADER);
+    this.aPos = gl.getAttribLocation(this.program, 'a_pos');
     this.uMatrix = gl.getUniformLocation(this.program, 'u_matrix');
     this.uPointSize = gl.getUniformLocation(this.program, 'u_pointSize');
     this.uMinZ = gl.getUniformLocation(this.program, 'u_minZ');
     this.uMaxZ = gl.getUniformLocation(this.program, 'u_maxZ');
-
-    // Dedicated VAO to avoid polluting MapLibre's internal WebGL2 state
-    this.vao = gl.createVertexArray();
-    this.buffer = gl.createBuffer();
-    gl.bindVertexArray(this.vao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.buffer);
-    const aPos = gl.getAttribLocation(this.program, 'a_pos');
-    gl.enableVertexAttribArray(aPos);
-    gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 0, 0);
-    gl.bindVertexArray(null);
-    gl.bindBuffer(gl.ARRAY_BUFFER, null);
   }
 
   render(gl: WebGL2RenderingContext, options: maplibregl.CustomRenderMethodInput): void {
-    if (!this.visible || !this.program || !this.vao || !this.buffer) return;
-    if (this.needsUpload && this.pendingData) {
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.buffer);
-      gl.bufferData(gl.ARRAY_BUFFER, this.pendingData, gl.STATIC_DRAW);
-      gl.bindBuffer(gl.ARRAY_BUFFER, null);
-      this.needsUpload = false;
+    if (!this.program) return;
+
+    // 1. Free GPU resources from previously cleared nodes
+    while (this.staleNodes.length > 0) {
+      const stale = this.staleNodes.pop()!;
+      gl.deleteBuffer(stale.buffer);
+      gl.deleteVertexArray(stale.vao);
     }
-    if (this.pointCount === 0 || !this.origin) return;
+
+    // 2. Upload any newly downloaded nodes to GPU
+    if (this.pendingUploads.size > 0) {
+      for (const node of this.pendingUploads.values()) {
+        this.uploadNode(gl, node);
+      }
+      this.pendingUploads.clear();
+    }
+
+    if (!this.visible || !this.origin || this.activeKeys.length === 0) return;
 
     const m = translateCameraMatrix(options.defaultProjectionData.mainMatrix, this.origin);
 
@@ -100,19 +170,61 @@ export class PointCloudLayer implements maplibregl.CustomLayerInterface, PointCl
     gl.uniform1f(this.uPointSize, this.pointSize * window.devicePixelRatio);
     gl.uniform1f(this.uMinZ, this.minZ);
     gl.uniform1f(this.uMaxZ, this.maxZ);
-    gl.bindVertexArray(this.vao);
-    gl.drawArrays(gl.POINTS, 0, this.pointCount);
+
+    // 3. Draw only the active nodes selected for the current view
+    for (const key of this.activeKeys) {
+      const gpuNode = this.gpuNodes.get(key);
+      if (!gpuNode || gpuNode.pointCount === 0) continue;
+      gl.bindVertexArray(gpuNode.vao);
+      gl.drawArrays(gl.POINTS, 0, gpuNode.pointCount);
+    }
     gl.bindVertexArray(null);
   }
 
   onRemove(_map: maplibregl.Map, gl: WebGL2RenderingContext): void {
-    if (this.buffer) gl.deleteBuffer(this.buffer);
-    if (this.vao) gl.deleteVertexArray(this.vao);
+    for (const node of this.gpuNodes.values()) {
+      gl.deleteBuffer(node.buffer);
+      gl.deleteVertexArray(node.vao);
+    }
+    for (const stale of this.staleNodes) {
+      gl.deleteBuffer(stale.buffer);
+      gl.deleteVertexArray(stale.vao);
+    }
+    this.gpuNodes.clear();
+    this.pendingUploads.clear();
+    this.staleNodes.length = 0;
+    this.activeKeys = [];
+
     if (this.program) gl.deleteProgram(this.program);
-    this.buffer = null;
-    this.vao = null;
     this.program = null;
+    this.aPos = -1;
     this.map = undefined;
+  }
+
+  private uploadNode(gl: WebGL2RenderingContext, data: LoadedNodeData): void {
+    if (this.aPos < 0) return;
+
+    const existing = this.gpuNodes.get(data.key);
+    if (existing) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, existing.buffer);
+      gl.bufferData(gl.ARRAY_BUFFER, data.positions, gl.STATIC_DRAW);
+      gl.bindBuffer(gl.ARRAY_BUFFER, null);
+      existing.pointCount = data.pointCount;
+      return;
+    }
+
+    // Create a dedicated VAO and VBO for this octree node
+    const vao = gl.createVertexArray()!;
+    const buffer = gl.createBuffer()!;
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, data.positions, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(this.aPos);
+    gl.vertexAttribPointer(this.aPos, 3, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+
+    this.gpuNodes.set(data.key, { vao, buffer, pointCount: data.pointCount });
   }
 }
 

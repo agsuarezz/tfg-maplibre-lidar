@@ -81,3 +81,43 @@ export function translateCameraMatrix(
   }
   return m;
 }
+
+/** Creates a fixed local Mercator origin for an entire streaming session */
+export function createLocalOrigin(lng: number, lat: number, meanZ: number): LocalOrigin {
+  const mc = maplibregl.MercatorCoordinate.fromLngLat([lng, lat], 0);
+  return {x: mc.x, y: mc.y, z: mc.z, lng, lat, meanZ};
+}
+
+/** Converts a WGS84 point (lng, lat, z in meters) to a Mercator offset relative to the origin */
+export function toRelativeMercator(lng: number, lat: number, z: number, origin: Pick<LocalOrigin, 'x' | 'y' | 'z'>): [number, number, number] {
+  const mc = maplibregl.MercatorCoordinate.fromLngLat([lng, lat], z);
+  return [mc.x - origin.x, mc.y - origin.y, mc.z - origin.z];
+}
+
+/** Computes the MapLibre 3D camera position in Mercator space relative to the cloud origin. */
+export function getCameraRelativePosition(
+  map: maplibregl.Map,
+  origin: Pick<LocalOrigin, 'x' | 'y' | 'z'>
+): [number, number, number] {
+  const center = map.getCenter();
+  const centerMc = maplibregl.MercatorCoordinate.fromLngLat(
+    [center.lng, center.lat],
+    map.getCenterElevation()
+  );
+
+  const fovRad = (map.getVerticalFieldOfView() * Math.PI) / 180;
+  const height = Math.max(map.getContainer().clientHeight, 1);
+  const cameraToCenterPx = (0.5 * height) / Math.tan(fovRad * 0.5);
+  const worldSize = 512 * Math.pow(2, map.getZoom());
+  const distMercator = cameraToCenterPx / worldSize;
+
+  const pitchRad = (map.getPitch() * Math.PI) / 180;
+  const bearingRad = (map.getBearing() * Math.PI) / 180;
+  const horiz = distMercator * Math.sin(pitchRad);
+
+  const camX = centerMc.x - Math.sin(bearingRad) * horiz;
+  const camY = centerMc.y + Math.cos(bearingRad) * horiz;
+  const camZ = centerMc.z + distMercator * Math.cos(pitchRad);
+
+  return [camX - origin.x, camY - origin.y, camZ - origin.z];
+}
