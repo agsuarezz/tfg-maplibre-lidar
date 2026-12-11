@@ -9,6 +9,10 @@ export interface LodSelectionInput {
   isNodeLoaded: (key: string) => boolean;
   /** Refine a node into its children when `node.diagonal / distance > detailThreshold` (default: 0.5). */
   detailThreshold?: number;
+  /** Previously refined parent keys used for hysteresis so active detail doesn't pop off immediately. */
+  previousRefinedKeys?: ReadonlySet<string>;
+  /** Hysteresis factor in (0, 1]: already-refined nodes stay refined until `ratio <= detailThreshold * hysteresis` (default: 0.75). */
+  hysteresis?: number;
 }
 
 export interface LodSelectionResult {
@@ -16,6 +20,8 @@ export interface LodSelectionResult {
   renderKeys: string[];
   /** Missing nodes to download, sorted by coarsest depth first and then highest D/d ratio. */
   loadKeys: string[];
+  /** Parent nodes that were refined into their children on this evaluation (pass back as `previousRefinedKeys`). */
+  refinedKeys: string[];
 }
 
 /**
@@ -24,10 +30,12 @@ export interface LodSelectionResult {
  * because each point exists in only one octree node.
  */
 export function selectLodNodes(input: LodSelectionInput): LodSelectionResult {
-  const { nodes, rootKey, cameraPos, isNodeLoaded } = input;
+  const { nodes, rootKey, cameraPos, isNodeLoaded, previousRefinedKeys } = input;
   const detailThreshold = input.detailThreshold ?? 0.5;
+  const hysteresis = Math.min(1, Math.max(0.05, input.hysteresis ?? 0.75));
 
   const renderKeys: string[] = [];
+  const refinedKeys: string[] = [];
   const pending: Array<{ key: string; depth: number; ratio: number }> = [];
 
   const visit = (key: string): void => {
@@ -46,8 +54,13 @@ export function selectLodNodes(input: LodSelectionInput): LodSelectionResult {
       pending.push({ key, depth: node.depth, ratio });
     }
 
+    // Apply hysteresis: once refined, require a lower ratio before collapsing children back to the parent
+    const wasRefined = previousRefinedKeys?.has(key) ?? false;
+    const threshold = wasRefined ? detailThreshold * hysteresis : detailThreshold;
+
     // Refine into children if the node is large enough relative to its distance from the camera
-    if (ratio > detailThreshold && node.children.length > 0) {
+    if (ratio > threshold && node.children.length > 0) {
+      refinedKeys.push(key);
       for (const childKey of node.children) {
         visit(childKey);
       }
@@ -62,5 +75,6 @@ export function selectLodNodes(input: LodSelectionInput): LodSelectionResult {
   return {
     renderKeys,
     loadKeys: pending.map((item) => item.key),
+    refinedKeys,
   };
 }

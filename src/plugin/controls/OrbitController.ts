@@ -1,11 +1,10 @@
 import type * as maplibregl from 'maplibre-gl';
-import type { OrbitTarget } from '../core/types';
 
-/** Right-click 3D orbit controller around the point cloud target. */
+/** Right-click 3D orbit controller around the current camera center. */
 export class OrbitController {
   private cleanup?: () => void;
 
-  attach(map: maplibregl.Map, getTarget: () => OrbitTarget | null): void {
+  attach(map: maplibregl.Map): void {
     this.detach();
     map.dragRotate.disable();
     const canvas = map.getCanvas();
@@ -28,12 +27,7 @@ export class OrbitController {
       lastY = e.clientY;
       const bearing = map.getBearing() + dx * 0.5;
       const pitch = Math.max(0, Math.min(map.getMaxPitch(), map.getPitch() - dy * 0.4));
-      const target = getTarget();
-      map.jumpTo({
-        ...(target ? { center: target.center, elevation: target.elevation } : {}),
-        bearing,
-        pitch,
-      });
+      map.jumpTo({ bearing, pitch });
     };
     const onMouseUp = () => {
       dragging = false;

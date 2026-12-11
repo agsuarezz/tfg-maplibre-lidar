@@ -20,6 +20,8 @@ export interface MiniLidarOptions {
   pointSize?: number;
   /** Refine an octree node when `node.diagonal / distance > detailThreshold` (default: 0.5). */
   detailThreshold?: number;
+  /** Hysteresis factor in (0, 1] to prevent LOD popping on small camera movements (default: 0.75). */
+  lodHysteresis?: number;
   /** Maximum number of concurrent HTTP Range node downloads (default: 4). */
   maxConcurrentLoads?: number;
   renderer?: MapLibrePointCloudRenderer;
@@ -35,6 +37,7 @@ export class MiniLidarPlugin implements maplibregl.IControl {
   private readonly registry: LoaderRegistry;
   private readonly orbit: OrbitController;
   private readonly detailThreshold: number;
+  private readonly lodHysteresis: number;
   private readonly maxConcurrentLoads: number;
 
   private container?: HTMLDivElement;
@@ -46,6 +49,7 @@ export class MiniLidarPlugin implements maplibregl.IControl {
   private session: CopcSession | null = null;
   private sessionToken = 0;
   private readonly inFlight = new Set<string>();
+  private refinedKeys = new Set<string>();
   private loadQueue: string[] = [];
   private lodTimer: number | null = null;
   private readonly onCameraMove = () => this.scheduleLodUpdate();
@@ -60,6 +64,7 @@ export class MiniLidarPlugin implements maplibregl.IControl {
     }
     this.orbit = options.orbitController ?? new OrbitController();
     this.detailThreshold = options.detailThreshold ?? 0.5;
+    this.lodHysteresis = options.lodHysteresis ?? 0.75;
     this.maxConcurrentLoads = options.maxConcurrentLoads ?? 4;
   }
 
@@ -74,9 +79,7 @@ export class MiniLidarPlugin implements maplibregl.IControl {
     map.on('move', this.onCameraMove);
     map.on('moveend', this.onCameraMove);
 
-    this.orbit.attach(map, () =>
-      this.center ? { center: this.center, elevation: this.centerZ } : null
-    );
+    this.orbit.attach(map);
 
     const btnCss =
       'flex:1;width:auto;height:auto;padding:3px 6px;border:1px solid #cbd5e1;border-radius:4px;font-size:11px;cursor:pointer;';
@@ -212,14 +215,17 @@ export class MiniLidarPlugin implements maplibregl.IControl {
     if (!this.session || !this.map) return;
 
     const cameraPos = getCameraRelativePosition(this.map, this.session.origin);
-    const { renderKeys, loadKeys } = selectLodNodes({
+    const { renderKeys, loadKeys, refinedKeys } = selectLodNodes({
       nodes: this.session.nodes,
       rootKey: this.session.rootKey,
       cameraPos,
       isNodeLoaded: (key) => this.renderer.hasNode(key),
       detailThreshold: this.detailThreshold,
+      previousRefinedKeys: this.refinedKeys,
+      hysteresis: this.lodHysteresis,
     });
 
+    this.refinedKeys = new Set(refinedKeys);
     this.renderer.setActiveNodes(renderKeys);
     this.loadQueue = loadKeys.filter((key) => !this.inFlight.has(key));
     this.updateCounter(renderKeys.length);
@@ -265,6 +271,7 @@ export class MiniLidarPlugin implements maplibregl.IControl {
     this.session = null;
     this.loadQueue = [];
     this.inFlight.clear();
+    this.refinedKeys.clear();
     if (this.lodTimer !== null) {
       window.clearTimeout(this.lodTimer);
       this.lodTimer = null;

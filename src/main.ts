@@ -21,8 +21,8 @@ const map = new maplibregl.Map({
 
 map.addControl(new maplibregl.NavigationControl(), 'top-right');
 
-const lidar = new MiniLidarPlugin({ pointSize: 3, detailThreshold: 0.25 });
+const lidar = new MiniLidarPlugin({ pointSize: 3, detailThreshold: 0.6 });
 map.addControl(lidar, 'top-left');
-lidar.load('/eii-ulpgc.copc.laz', false, { zOffset: -5 }).catch((err) => {
+lidar.load('/tafira-ulpgc-full.copc.laz', false, { zOffset: 0 }).catch((err) => {
   console.error('Error loading point cloud:', err);
 });
