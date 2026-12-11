@@ -8,7 +8,7 @@ import type {
   PointCloudLoader,
   PointCloudRenderer,
 } from '../core/types';
-import { CopcLoader, CopcSession } from '../loaders/CopcLoader';
+import { CopcSession } from '../loaders/CopcLoader';
 import { XyzLoader } from '../loaders/XyzLoader';
 import { PointCloudLayer } from '../rendering/PointCloudLayer';
 import { OrbitController } from './OrbitController';
@@ -57,8 +57,7 @@ export class MiniLidarPlugin implements maplibregl.IControl {
   constructor(options: MiniLidarOptions = {}) {
     this.renderer =
       options.renderer ?? new PointCloudLayer(options.layerId ?? 'mini-lidar-layer', options.pointSize ?? 5);
-    this.registry =
-      options.registry ?? new LoaderRegistry([new CopcLoader(), new XyzLoader()]);
+    this.registry = options.registry ?? new LoaderRegistry([new XyzLoader()]);
     if (options.loaders) {
       for (const loader of options.loaders) this.registry.register(loader);
     }

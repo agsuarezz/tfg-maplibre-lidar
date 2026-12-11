@@ -3,16 +3,7 @@ import { createLazPerf, type LazPerf } from 'laz-perf';
 import lazPerfWasmUrl from 'laz-perf/lib/web/laz-perf.wasm?url';
 import proj4 from 'proj4';
 import { createLocalOrigin, toRelativeMercator } from '../core/MercatorCore';
-import type {
-  LoadedNodeData,
-  LocalOrigin,
-  OctreeNodeMeta,
-  Point3D,
-  PointCloudLoadOptions,
-  PointCloudLoader,
-} from '../core/types';
-
-export type CopcLoadOptions = PointCloudLoadOptions;
+import type { LoadedNodeData, LocalOrigin, OctreeNodeMeta } from '../core/types';
 
 let lazPerfPromise: Promise<LazPerf> | null = null;
 
@@ -42,73 +33,6 @@ async function loadAllNodes(
     if (subPage) await loadAllNodes(getter, subPage, out);
   }
   return out;
-}
-
-/** Downloads and decodes a .copc.laz file level by level according to the octree. */
-export async function loadCopc(url: string, options: CopcLoadOptions = {}): Promise<Point3D[]> {
-  const groundAlign = options.groundAlign ?? true;
-  const getter = createRangeGetter(url);
-  const [lazPerf, copc] = await Promise.all([getLazPerf(), Copc.create(getter)]);
-  const allNodes = await loadAllNodes(getter, copc.info.rootHierarchyPage);
-
-  // Group nodes by octree depth (0 = initial overview, 1..N = higher detail)
-  const byDepth = new Map<number, Hierarchy.Node[]>();
-  for (const [key, node] of Object.entries(allNodes)) {
-    if (!node || node.pointCount === 0) continue;
-    const depth = Number(key.split('-')[0]);
-    if (options.maxDepth !== undefined && depth > options.maxDepth) continue;
-    const list = byDepth.get(depth) ?? [];
-    list.push(node);
-    byDepth.set(depth, list);
-  }
-
-  const toWgs84 = copc.wkt ? proj4(copc.wkt, 'EPSG:4326') : null;
-  let baseZ = groundAlign && copc.header.max[2] > copc.header.min[2] ? copc.header.min[2] : NaN;
-  const points: Point3D[] = [];
-
-  for (const depth of [...byDepth.keys()].sort((a, b) => a - b)) {
-    const views = await Promise.all(
-      byDepth.get(depth)!.map((node) =>
-        Copc.loadPointDataView(getter, copc, node, { lazPerf, include: ['X', 'Y', 'Z'] })
-      )
-    );
-
-    if (groundAlign && Number.isNaN(baseZ)) {
-      baseZ = Infinity;
-      for (const v of views) {
-        const getZ = v.getter('Z');
-        for (let i = 0; i < v.pointCount; i++) baseZ = Math.min(baseZ, getZ(i));
-      }
-      if (!Number.isFinite(baseZ)) baseZ = 0;
-    }
-
-    for (const view of views) {
-      const getX = view.getter('X');
-      const getY = view.getter('Y');
-      const getZ = view.getter('Z');
-      for (let i = 0; i < view.pointCount; i++) {
-        const [lng, lat] = toWgs84 ? toWgs84.forward([getX(i), getY(i)]) : [getX(i), getY(i)];
-        const z = getZ(i);
-        points.push({ lng, lat, z: groundAlign ? z - baseZ : z });
-      }
-    }
-    options.onProgress?.(points, depth);
-  }
-
-  return points;
-}
-
-/** Loader for Cloud Optimized Point Cloud (.copc.laz) files. */
-export class CopcLoader implements PointCloudLoader {
-  readonly id = 'copc';
-
-  canLoad(url: string): boolean {
-    return /\.copc\.laz(\?.*)?$/i.test(url);
-  }
-
-  load(url: string, options: PointCloudLoadOptions = {}): Promise<Point3D[]> {
-    return loadCopc(url, options);
-  }
 }
 
 export interface CopcSessionOptions {
